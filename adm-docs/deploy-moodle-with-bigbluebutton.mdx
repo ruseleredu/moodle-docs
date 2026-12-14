@@ -1,0 +1,345 @@
+---
+id: deploy-moodle-with-bigbluebutton
+title: Deploy Moodle alongside BigBlueButton 4.0
+sidebar_label: Moodle on the BBB server
+description: Host Moodle (Docker) at https://moodle.ct.utfpr.edu.br on the same Ubuntu 24.04 server that runs BigBlueButton 4.0, reusing BBB's HAProxy and nginx.
+tags: [moodle, bigbluebutton, docker, nginx, haproxy, letsencrypt]
+---
+
+# Deploy Moodle alongside BigBlueButton 4.0
+
+This guide shows how to run a Docker-based Moodle at **`https://moodle.ct.utfpr.edu.br`** on the same server that already runs **BigBlueButton 4.0** at **`https://moodleconf.ct.utfpr.edu.br`**.
+
+BigBlueButton already owns ports **80** and **443**, so Moodle does **not** listen on them. Instead, Moodle's container listens only on `127.0.0.1`, and BBB's existing front end routes the new hostname to it.
+
+## Architecture
+
+```text
+Internet :443 ──► HAProxy (TLS termination, one certificate for both names)
+                      │  PROXY protocol
+                      ▼
+                  nginx 127.0.0.1:81 / :82
+                      ├─ moodleconf.ct.utfpr.edu.br ──► BigBlueButton
+                      └─ moodle.ct.utfpr.edu.br     ──► 127.0.0.1:8095 (moodle-app container)
+
+Internet :80  ──► nginx  (Let's Encrypt challenge + redirect to HTTPS)
+```
+
+| Component             | Value                                               |
+| --------------------- | --------------------------------------------------- |
+| OS                    | Ubuntu 24.04 LTS                                    |
+| BigBlueButton         | 4.0.x, installed with `bbb-install.sh -v noble-400` |
+| Public IP             | `200.134.25.196`                                    |
+| BBB hostname          | `moodleconf.ct.utfpr.edu.br`                        |
+| Moodle hostname       | `moodle.ct.utfpr.edu.br`                            |
+| Moodle project folder | `/opt/mdl53`                                        |
+| Moodle local port     | `127.0.0.1:8095`                                    |
+| phpMyAdmin local port | `127.0.0.1:8080` (SSH tunnel only)                  |
+
+:::warning[Port 8085 is taken]
+BigBlueButton 4.0 already uses `127.0.0.1:8085`. If Moodle is published on that port, `moodle-app` fails with `failed to bind host port 127.0.0.1:8085/tcp: address already in use`. This guide uses **8095**.
+:::
+
+## Prerequisites
+
+- BigBlueButton 4.0 installed and healthy (`sudo bbb-conf --check` shows no problems).
+- Docker Engine and the Compose plugin installed from Docker's official repository.
+- A DNS **A record** `moodle.ct.utfpr.edu.br → 200.134.25.196`.
+- Root or sudo access over SSH.
+
+Check the current setup:
+
+```bash
+dig +short moodle.ct.utfpr.edu.br                     # 200.134.25.196
+sudo ss -tlnp | grep -E ':(80|443|81|82)\s'           # 443 = haproxy, 80/81/82 = nginx
+grep -E 'bind|crt' /etc/haproxy/haproxy.cfg
+grep -E 'authenticator|webroot' /etc/letsencrypt/renewal/moodleconf.ct.utfpr.edu.br.conf
+ls /etc/letsencrypt/renewal-hooks/deploy/             # should contain: haproxy
+grep -n 'listen' /etc/nginx/sites-available/bigbluebutton
+```
+
+Expected highlights:
+
+- HAProxy binds `*:443` with `crt /etc/haproxy/certbundle.pem` and `alpn http/1.1,stun.turn`. There is **no `h2`**, so nginx must not use `http2` on ports 81/82.
+- Let's Encrypt uses `authenticator = webroot` with `webroot_path = /var/www/bigbluebutton-default/assets`.
+- BBB's nginx listens on `127.0.0.1:81/82` **with** `proxy_protocol` and on `[::1]:81/82` **without** it.
+
+## 1. Generate passwords
+
+Use long random passwords made only of letters and digits. Characters such as `$`, `#`, `&`, `/`, quotes and spaces break `.env` files, Docker Compose and `sed`.
+
+```bash
+for i in 1 2 3; do tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32; echo; done
+```
+
+Store them in a password manager. Use one each for `DB_PASS`, `LOGDB_PASS` and `ADMIN_PASS`.
+
+:::danger[Set passwords before the first start]
+MariaDB reads the passwords only when it **creates** its data volume. Changing `.env` later does not change the database password (see [Changing a database password later](#changing-a-database-password-later)).
+:::
+
+## 2. Configure the Moodle project
+
+### `.env`
+
+In `/opt/mdl53/.env`, set at least:
+
+```ini title="/opt/mdl53/.env"
+# --- Network Settings ---
+HOST_PORT=8095
+
+# --- Database Credentials ---
+DB_NAME=moodle
+DB_USER=moodleuser
+DB_PASS=<random 32 chars>
+DB_TYPE=mariadb
+DB_HOST=mariadb
+
+# --- Log Database ---
+LOGDB_HOST=mariadb-logs
+LOGDB_TYPE=mariadb
+LOGDB_NAME=moodle_logs
+LOGDB_USER=moodlelogs
+LOGDB_PASS=<random 32 chars>
+LOGDB_TABLE=mdl_logstore_standard_log
+LOGDB_MODE=replace
+
+# --- Moodle Settings ---
+MOODLE_URL=https://moodle.ct.utfpr.edu.br
+MDLREPO=https://github.com/moodle/moodle.git
+MDLVER=503
+MDLBRANCH=MOODLE_${MDLVER}_STABLE
+PLGSREPO=ProjetoSophiaDev/moodle${MDLVER}plugins
+PLGBRANCH=main
+MDLHOME=/var/www/html
+APACHE_DOC=/var/www/html/public
+
+# --- Moodle admin (first install only) ---
+ADMIN_PASS=<random 32 chars>
+ADMIN_EMAIL=ruseler@utfpr.edu.br
+
+# --- Runtime ---
+PHP_VERSION=8.4
+TZ=America/Sao_Paulo
+```
+
+### `docker-compose.yml`: bind ports to localhost
+
+:::warning[Docker bypasses UFW]
+Ports published by Docker are opened in iptables **before** UFW rules apply. A port published as `"8095:80"` is reachable from the whole internet even when UFW blocks it. Always prefix published ports with `127.0.0.1:`.
+:::
+
+Change the two `ports:` entries:
+
+```yaml title="/opt/mdl53/docker-compose.yml (excerpt)"
+moodle:
+  image: ruseler/moodle-php-apache:${PHP_VERSION}
+  container_name: moodle-app
+  ports:
+    - "127.0.0.1:${HOST_PORT}:80"
+  # ...
+
+phpmyadmin:
+  image: phpmyadmin:latest
+  ports:
+    - "127.0.0.1:8080:80"
+  # ...
+```
+
+Confirm the port is free (the command must print nothing):
+
+```bash
+sudo ss -tlnp | grep ':8095\s'
+```
+
+## 3. Create the nginx site
+
+Create `/etc/nginx/sites-available/moodle`. The `listen` lines for 81/82 must match BBB's file **exactly**, minus any `default_server`.
+
+```nginx title="/etc/nginx/sites-available/moodle"
+# HTTP: Let's Encrypt challenge + redirect to HTTPS
+server {
+    listen 80;
+    listen [::]:80;
+    server_name moodle.ct.utfpr.edu.br;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/bigbluebutton-default/assets;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# HTTPS (TLS already terminated by HAProxy)
+server {
+    listen 127.0.0.1:82 proxy_protocol;
+    listen [::1]:82;
+    listen 127.0.0.1:81 proxy_protocol;
+    listen [::1]:81;
+    server_name moodle.ct.utfpr.edu.br;
+
+    # Real client IP from HAProxy's PROXY protocol
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+
+    client_max_body_size 512M;
+    proxy_read_timeout 300s;
+
+    location / {
+        proxy_pass http://127.0.0.1:8095;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host $host;
+    }
+}
+```
+
+Enable it and reload nginx:
+
+```bash
+sudo ln -sf /etc/nginx/sites-available/moodle /etc/nginx/sites-enabled/moodle
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+:::note
+If `nginx -t` reports a duplicate or conflicting `real_ip` setting, BBB already sets it globally. Remove the `set_real_ip_from` and `real_ip_header` lines and test again.
+:::
+
+## 4. Add the Moodle hostname to the certificate
+
+HAProxy serves a single certificate bundle, so expand the existing BBB certificate to cover both names:
+
+```bash
+sudo certbot certonly --cert-name moodleconf.ct.utfpr.edu.br --expand \
+  --webroot -w /var/www/bigbluebutton-default/assets \
+  -d moodleconf.ct.utfpr.edu.br -d moodle.ct.utfpr.edu.br
+```
+
+The deploy hook `/etc/letsencrypt/renewal-hooks/deploy/haproxy` rebuilds `/etc/haproxy/certbundle.pem`. Reload HAProxy and verify:
+
+```bash
+sudo systemctl reload haproxy
+echo | openssl s_client -connect moodle.ct.utfpr.edu.br:443 -servername moodle.ct.utfpr.edu.br 2>/dev/null \
+  | openssl x509 -noout -ext subjectAltName
+```
+
+Expected: `DNS:moodleconf.ct.utfpr.edu.br, DNS:moodle.ct.utfpr.edu.br`.
+
+Check routing before Moodle starts:
+
+```bash
+curl -sI https://moodle.ct.utfpr.edu.br | head -1       # 502 Bad Gateway = routing OK, Moodle not up yet
+curl -sI https://moodleconf.ct.utfpr.edu.br | head -1   # BBB still answers
+```
+
+## 5. Start Moodle
+
+```bash
+cd /opt/mdl53
+docker compose up -d
+docker compose logs -f moodle-cli     # one-shot install job; can take ~10 minutes
+docker compose ps                     # moodle-app, moodle-cron, mariadb, mariadb-logs, moodle-redis = Up
+```
+
+:::tip[Restarting only the web containers]
+`moodle-cli` runs again on every `docker compose up`. To start or recreate only the web and cron containers without re-running the install job:
+
+```bash
+docker compose up -d --no-deps moodle moodle-cron
+```
+
+:::
+
+## 6. Tell Moodle it is behind HTTPS
+
+TLS ends at HAProxy, so Moodle receives plain HTTP and must be told the original request was HTTPS. Without this setting you get redirect loops or mixed-content warnings.
+
+```bash
+docker exec moodle-app grep -n -E 'wwwroot|sslproxy' /var/www/html/config.php
+```
+
+- `wwwroot` must be `https://moodle.ct.utfpr.edu.br`.
+- If `sslproxy` is missing, add it:
+
+```bash
+docker exec moodle-app sed -i "/require_once.*setup.php/i \$CFG->sslproxy = true;" /var/www/html/config.php
+```
+
+Test:
+
+```bash
+curl -sI https://moodle.ct.utfpr.edu.br | head -1       # 200 or 303
+```
+
+Open **https://moodle.ct.utfpr.edu.br** and log in as `admin` with `ADMIN_PASS`.
+
+## 7. Post-install settings in Moodle
+
+1. **Logged IP address:** go to _Site administration → Server → HTTP_ and set **Logged IP address source** to `HTTP_X_FORWARDED_FOR`, so logs show real client IPs instead of `127.0.0.1`.
+2. **BigBlueButton connection:** get the URL and secret on the server:
+
+   ```bash
+   sudo bbb-conf --secret
+   ```
+
+   Then go to _Site administration → Plugins → Activity modules → BigBlueButton → General settings_ and set:
+   - **Server URL:** `https://moodleconf.ct.utfpr.edu.br/bigbluebutton/`
+   - **Shared secret:** the value printed above
+
+3. **Admin password:** change it to a password stored in your password manager.
+
+## Accessing phpMyAdmin
+
+phpMyAdmin is bound to `127.0.0.1:8080` and is not exposed publicly. Reach it through an SSH tunnel from your workstation:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 ruseler@200.134.25.196
+```
+
+Then open `http://localhost:8080`.
+
+## Changing a database password later
+
+Updating `.env` alone is not enough, because MariaDB stores the password in its data volume. For the main database:
+
+```bash
+cd /opt/mdl53
+NEW=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32); echo "$NEW"   # save it
+
+docker exec -it mariadb mariadb -uroot -p -e \
+  "ALTER USER 'moodleuser'@'%' IDENTIFIED BY '$NEW';
+   ALTER USER 'root'@'%' IDENTIFIED BY '$NEW';
+   ALTER USER 'root'@'localhost' IDENTIFIED BY '$NEW';
+   FLUSH PRIVILEGES;"
+# enter the OLD DB_PASS when prompted
+```
+
+Then update the new password in:
+
+1. `DB_PASS=` in `/opt/mdl53/.env`
+2. `$CFG->dbpass` in `/var/www/html/config.php` inside `moodle-app`
+3. Restart: `docker compose up -d --no-deps moodle moodle-cron`
+
+Repeat for `mariadb-logs` (`LOGDB_PASS`, user `moodlelogs`, and the external log store settings in Moodle). Change one database at a time and confirm Moodle still loads after each.
+
+## Troubleshooting
+
+| Symptom                                                               | Cause                                          | Fix                                                                       |
+| --------------------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------- |
+| `failed to bind host port 127.0.0.1:8085/tcp: address already in use` | Port used by BigBlueButton                     | Set `HOST_PORT=8095`, update `proxy_pass`, reload nginx                   |
+| `502 Bad Gateway` on `moodle.ct.utfpr.edu.br`                         | `moodle-app` not running or wrong port         | `docker compose ps`; check `HOST_PORT` matches `proxy_pass`               |
+| Browser warns about the certificate                                   | Certificate lacks the Moodle name              | Re-run the `certbot --expand` command, then `systemctl reload haproxy`    |
+| Redirect loop or mixed-content warnings                               | `sslproxy` not set or `wwwroot` uses `http://` | Step 6                                                                    |
+| All logins show IP `127.0.0.1`                                        | IP source not configured                       | Step 7, item 1                                                            |
+| Database error after changing `.env`                                  | Password changed only in `.env`                | [Changing a database password later](#changing-a-database-password-later) |
+
+## Maintenance notes
+
+- **BigBlueButton updates** are applied by re-running `bbb-install.sh` with the same arguments. The installer can rewrite the HAProxy and nginx configuration or request a certificate for the BBB hostname only. After every BBB update, check that:
+  - `https://moodle.ct.utfpr.edu.br` still loads, and
+  - the certificate still lists both names (Step 4 verification command).
+- **Resources:** BigBlueButton is designed for a dedicated server. With 16 cores and 32 GB of RAM, sharing it with Moodle works for moderate use. If meetings degrade during heavy Moodle activity (quizzes, backups, cron), move Moodle to its own server.
+- **Never commit `.env`** or paste real passwords into tickets or chats.
