@@ -1,0 +1,375 @@
+---
+id: deploy-vpl-jail
+title: Set up VPL and VPL Question with a Docker jail server
+sidebar_label: VPL execution server
+description: Run the VPL Jail System in Docker at https://vpl.ct.utfpr.edu.br behind BigBlueButton's HAProxy and nginx, and connect Moodle's Virtual Programming Lab and VPL Question plugins to it.
+tags: [moodle, vpl, vplquestion, docker, nginx, haproxy, letsencrypt]
+---
+
+# Set up VPL and VPL Question with a Docker jail server
+
+This guide adds the **Virtual Programming Lab (VPL)** and **VPL Question** plugins to the Moodle at `https://moodle.ct.utfpr.edu.br`, with the **VPL Jail System** (the sandbox that compiles and runs student code) in its own Docker Compose project at **`https://vpl.ct.utfpr.edu.br`**.
+
+The server already runs BigBlueButton 4.0 and Moodle. HAProxy owns port 443 and nginx routes each hostname. See _Deploy Moodle alongside BigBlueButton 4.0_.
+
+## How it works
+
+Unlike STACK (goemaxima) or CodeRunner (Jobe), VPL is reached by **two** clients:
+
+1. **The Moodle server** sends task requests (`available`, `request`, …) to the jail over HTTPS.
+2. **Students' browsers** connect **directly** to the jail over WebSockets (`wss://`) to show the run console.
+
+So the jail must have a **public HTTPS hostname with a valid certificate**. It cannot live only on a private Docker network.
+
+```text
+Browser ── https / wss :443 ──► HAProxy (TLS) ──► nginx (vpl.ct.utfpr.edu.br) ──► 127.0.0.1:8096 ──► vpl-jail :80
+Moodle  ── https://vpl.ct.utfpr.edu.br/SECRET ─────────────────────────────────┘
+```
+
+The jail listens on plain HTTP inside the container, but it **reports port 443** (`VPL_JAIL_SECURE_PORT=443`) to Moodle. Moodle builds the browser URLs from the **host** in its configured server URL plus the **port the jail reports**, so browsers use `wss://vpl.ct.utfpr.edu.br:443/...`.
+
+:::info[Why not `https://moodle.ct.utfpr.edu.br/vpl`?]
+A path-based address does not work. VPL builds its check and WebSocket URLs from the host and the reported port only, with fixed paths at the root (for example `/OK`). Those requests would reach Moodle instead of the jail. A dedicated hostname is required.
+:::
+
+| Item                      | Value                                    |
+| ------------------------- | ---------------------------------------- |
+| Jail hostname             | `vpl.ct.utfpr.edu.br` → `200.134.25.196` |
+| Compose project           | `/opt/vpl-jail`                          |
+| Image                     | `jcrodriguezvpl/jail-ubuntu-full:latest` |
+| Local port (nginx → jail) | `127.0.0.1:8096` → container `80`        |
+| Port reported to Moodle   | `443`                                    |
+| Moodle server URL         | `https://vpl.ct.utfpr.edu.br/SECRET`     |
+
+## Prerequisites
+
+- BigBlueButton 4.0 with HAProxy on 443 and nginx on `127.0.0.1:81/82`. See the Moodle deployment guide.
+- Docker Engine and the Compose plugin.
+- Moodle plugins:
+  - **Virtual programming lab** (`mod_vpl`)
+  - **VPL Question** (`qtype_vplquestion`), if you want coding questions in quizzes. It depends on `mod_vpl`.
+
+:::warning[Check plugin compatibility]
+Before installing, check on moodle.org that the plugin release supports your Moodle version. This server runs Moodle 5.3 (`MDLVER=503`).
+:::
+
+## 1. DNS
+
+Create an A record:
+
+```text
+vpl.ct.utfpr.edu.br.   A   200.134.25.196
+```
+
+Verify:
+
+```bash
+dig +short vpl.ct.utfpr.edu.br     # 200.134.25.196
+```
+
+## 2. nginx site
+
+:::danger[Order matters]
+Create and enable the nginx site **before** requesting the certificate. Without it, Let's Encrypt gets a `404` for `/.well-known/acme-challenge/...` and the certificate is not updated.
+:::
+
+Create `/etc/nginx/sites-available/vpl`:
+
+```nginx title="/etc/nginx/sites-available/vpl"
+# WebSocket upgrade helper (unique name to avoid clashing with BBB's config)
+map $http_upgrade $vpl_conn_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# HTTP: Let's Encrypt challenge + redirect to HTTPS
+server {
+    listen 80;
+    listen [::]:80;
+    server_name vpl.ct.utfpr.edu.br;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/bigbluebutton-default/assets;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# HTTPS (TLS already terminated by HAProxy)
+server {
+    listen 127.0.0.1:82 proxy_protocol;
+    listen [::1]:82;
+    listen 127.0.0.1:81 proxy_protocol;
+    listen [::1]:81;
+    server_name vpl.ct.utfpr.edu.br;
+
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+
+    client_max_body_size 64M;
+
+    location / {
+        proxy_pass http://127.0.0.1:8096;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $vpl_conn_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+
+        # REQUIRED: Moodle reads the jail version from this header
+        proxy_pass_header Server;
+    }
+}
+```
+
+:::danger[Do not remove `proxy_pass_header Server`]
+Moodle's VPL reads the jail version from the `Server: vpl-jail-system <version>` response header. By default, nginx replaces it with `Server: nginx`. VPL then treats the jail as too old and shows **"Not used due server software update required"**.
+:::
+
+Copy the `listen` lines for 81/82 exactly from `/etc/nginx/sites-available/bigbluebutton`, without `default_server`. In particular, `[::1]` listeners do **not** use `proxy_protocol`, and there is no `http2` because HAProxy offers only `http/1.1`.
+
+Enable it and reload nginx:
+
+```bash
+sudo ln -sf /etc/nginx/sites-available/vpl /etc/nginx/sites-enabled/vpl
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+If `nginx -t` reports a duplicate `real_ip` setting, remove the `set_real_ip_from` and `real_ip_header` lines.
+
+Test the challenge path:
+
+```bash
+sudo mkdir -p /var/www/bigbluebutton-default/assets/.well-known/acme-challenge
+echo ok | sudo tee /var/www/bigbluebutton-default/assets/.well-known/acme-challenge/test
+curl -s http://vpl.ct.utfpr.edu.br/.well-known/acme-challenge/test      # ok
+sudo rm /var/www/bigbluebutton-default/assets/.well-known/acme-challenge/test
+```
+
+## 3. Certificate
+
+HAProxy serves one certificate, so add the new name to the existing one:
+
+```bash
+sudo certbot certonly --cert-name moodleconf.ct.utfpr.edu.br --expand \
+  --webroot -w /var/www/bigbluebutton-default/assets \
+  -d moodleconf.ct.utfpr.edu.br -d moodle.ct.utfpr.edu.br -d vpl.ct.utfpr.edu.br
+sudo systemctl reload haproxy
+```
+
+It must end with **"Successfully received certificate"**. Verify:
+
+```bash
+echo | openssl s_client -connect vpl.ct.utfpr.edu.br:443 -servername vpl.ct.utfpr.edu.br 2>/dev/null \
+  | openssl x509 -noout -ext subjectAltName
+# DNS:moodle.ct.utfpr.edu.br, DNS:moodleconf.ct.utfpr.edu.br, DNS:vpl.ct.utfpr.edu.br
+```
+
+Restart the jail whenever the certificate renews:
+
+```bash
+printf '#!/bin/sh\ndocker restart vpl-jail\n' | sudo tee /etc/letsencrypt/renewal-hooks/deploy/vpl-jail
+sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/vpl-jail
+```
+
+## 4. Jail container
+
+### Secret path
+
+The jail rejects task requests whose URL path does not match `URLPATH`, so the path works as a shared secret between Moodle and the jail.
+
+```bash
+sudo mkdir -p /opt/vpl-jail && cd /opt/vpl-jail
+echo "VPL_JAIL_SECRET=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)" | sudo tee .env
+sudo ss -tlnp | grep ':8096\s'      # must print nothing
+```
+
+### Compose file
+
+Keep only one compose file in the folder. If both `compose.yaml` and `docker-compose.yml` exist, Compose warns and uses `compose.yaml`.
+
+```yaml title="/opt/vpl-jail/compose.yaml"
+name: vpl-jail
+services:
+  vpl-jail:
+    image: jcrodriguezvpl/jail-ubuntu-full:latest
+    container_name: vpl-jail
+    restart: always
+    privileged: false
+    ports:
+      - "127.0.0.1:8096:80" # only nginx can reach it
+    environment:
+      VPL_JAIL_PORT: "80" # plain HTTP/WS, used by nginx
+      VPL_JAIL_SECURE_PORT: "443" # reported to Moodle -> browsers use wss://vpl...:443
+      VPL_JAIL_SSL_CERT_FILE: /etc/letsencrypt/live/moodleconf.ct.utfpr.edu.br/fullchain.pem
+      VPL_JAIL_SSL_KEY_FILE: /etc/letsencrypt/live/moodleconf.ct.utfpr.edu.br/privkey.pem
+      VPL_JAIL_URLPATH: /${VPL_JAIL_SECRET:?set VPL_JAIL_SECRET in .env}
+      VPL_JAIL_USE_NAMESPACE: "false"
+      TZ: America/Sao_Paulo
+    volumes:
+      - /etc/letsencrypt:/etc/letsencrypt:ro # valid cert for the jail's 443 listener
+    # protect BBB and Moodle from runaway student code
+    cpus: 4
+    mem_limit: 6g
+```
+
+Start it:
+
+```bash
+cd /opt/vpl-jail
+docker compose up -d
+docker exec vpl-jail env | grep VPL_JAIL_URLPATH      # /SECRET (same as .env)
+docker logs vpl-jail --tail 30                        # "Jail ready for use"
+```
+
+The full image is large, so the first pull takes several minutes.
+
+### Expected startup warnings
+
+| Warning                                                          | Meaning here                                                                                                                                                                                                                                                                                  |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `URLPATH is set but unciphered port (HTTP) is enabled`           | Safe. Plain HTTP only runs between nginx and the container on this host. Everything from outside uses HTTPS.                                                                                                                                                                                  |
+| `TASK_ONLY_FROM is not set`                                      | Expected. All requests arrive through nginx with the same source address, so IP filtering cannot tell Moodle apart. The secret path does that job.                                                                                                                                            |
+| `Server is on a private network`                                 | Expected. The container sits behind the proxy.                                                                                                                                                                                                                                                |
+| `Cgroup hierarchy unavailable ... without cgroup memory control` | Individual student programs are not memory-limited inside the jail. The container's `cpus` and `mem_limit` still protect the server. Enabling per-program limits needs `privileged: true` or a writable `/sys/fs/cgroup`, which is not recommended on a server that also runs BBB and Moodle. |
+
+## 5. Test the jail
+
+### Basic check (the same one Moodle runs)
+
+```bash
+curl -sS https://vpl.ct.utfpr.edu.br/OK ; echo
+# <!DOCTYPE html><html><body><h1>OK</h1></body></html>
+
+docker exec moodle-app php -r 'echo file_get_contents("https://vpl.ct.utfpr.edu.br/OK"),"\n";'
+```
+
+### Task request, direct and through the proxy
+
+```bash
+SECRET=$(grep VPL_JAIL_SECRET /opt/vpl-jail/.env | cut -d= -f2)
+BODY='{"method":"available","params":{"maxmemory":100000000},"id":"test-1"}'
+
+# direct to the container
+curl -s -i -X POST -H 'Content-Type: application/json' --data "$BODY" \
+  http://127.0.0.1:8096/$SECRET | grep -iE '^(HTTP|server)|result|error'
+
+# through HAProxy + nginx (what Moodle uses)
+curl -s -i -X POST -H 'Content-Type: application/json' --data "$BODY" \
+  https://vpl.ct.utfpr.edu.br/$SECRET | grep -iE '^(HTTP|server)|result|error'
+```
+
+Both must return the same three things:
+
+```text
+HTTP/1.1 200 OK
+Server: vpl-jail-system 5.0.3
+{"jsonrpc":"2.0","result":{"status":"ready", ... ,"secureport":443},"id":"test-1"}
+```
+
+- `Server: vpl-jail-system ...` must also appear **through the proxy**. If it is missing, check `proxy_pass_header Server`.
+- `secureport` must be `443`.
+
+## 6. Configure Moodle
+
+### VPL
+
+Go to _Site administration → Plugins → Activity modules → Virtual programming lab_ and set **Execution servers list** to:
+
+```text
+https://vpl.ct.utfpr.edu.br/SECRET
+```
+
+Use the value of `VPL_JAIL_SECRET` from `/opt/vpl-jail/.env`. Use exactly one line, with no trailing slash. In each activity, leave _Execution options → Local execution servers_ empty unless you need a different server.
+
+### Check the server
+
+In a test VPL activity, open _More → Check execution servers_. The expected result is:
+
+| #   | Server | Current status | Errors |
+| --- | ------ | -------------- | ------ |
+| 1   | vpl    | ready          | 0      |
+
+Then write a small program, such as `print("hello")` in Python, and use **Run**, which opens a WebSocket console, and **Evaluate**.
+
+### Recommended resource limits
+
+The jail allows long, memory-hungry runs by default (up to 30 minutes and about 2 GB per task). For quiz activities, set lower limits in _Execution options → Resource limits_, for example:
+
+| Limit                       | Suggested for quizzes |
+| --------------------------- | --------------------- |
+| Maximum execution time      | 10–60 s               |
+| Maximum memory used         | 256–512 MB            |
+| Maximum number of processes | 50–100                |
+
+### VPL Question
+
+1. Create a dedicated VPL activity in the course to act as the template. Its required file must contain the `{{ANSWER}}` tag, which is where the student's code is inserted.
+2. Create a question of type **VPL Question** and select that VPL as the template.
+3. Edit the question's execution files, such as `vpl_evaluate.cases`, per question.
+4. Add the question to a quiz and test it with a student account.
+
+## Troubleshooting
+
+| Symptom                                                                                      | Cause                                                                    | Fix                                                                                                                                      |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Certbot: `Invalid response ... acme-challenge ...: 404`                                      | nginx `vpl` site not enabled yet                                         | Step 2, then re-run certbot                                                                                                              |
+| `SSL: no alternative certificate subject name matches target hostname 'vpl.ct.utfpr.edu.br'` | Certificate lacks the `vpl` name                                         | Step 3, then check `subjectAltName`                                                                                                      |
+| **Not used due server software update required**                                             | VPL cannot read the jail version because nginx hides the `Server` header | Add `proxy_pass_header Server;`, reload nginx, clear the server status (below)                                                           |
+| `curl -s` prints an empty line                                                               | `-s` hides errors                                                        | Use `curl -sS` to see the error                                                                                                          |
+| Task request returns 404                                                                     | Secret path differs between Moodle and the jail                          | Compare `.env`, `docker exec vpl-jail env`, and the Moodle URL                                                                           |
+| Old error still shown after a fix                                                            | VPL stores server status and waits before retrying                       | Clear the status table (below)                                                                                                           |
+| Run console opens but stays blank or disconnects                                             | WebSocket not upgraded, or a proxy timeout                               | Browser _F12 → Network → WS_: check the `wss://` URL. Check the `Upgrade` headers in nginx and HAProxy's `timeout tunnel/client/server`. |
+
+### Clearing VPL's stored server status
+
+VPL keeps per-server status, including failures, in the `vpl_jailservers` table and recreates the rows automatically, so clearing them is safe:
+
+```bash
+cd /opt/mdl53
+docker exec -it mariadb mariadb -u moodleuser -p moodle -e "DELETE FROM mdl_vpl_jailservers;"
+```
+
+Enter `DB_PASS` from `/opt/mdl53/.env`. Adjust the `mdl_` prefix if yours differs. Then reload _Check execution servers_.
+
+## Maintenance
+
+### Rotate the secret
+
+Rotate it whenever it may have been exposed, such as in tickets, chats or screenshots:
+
+```bash
+cd /opt/vpl-jail
+echo "VPL_JAIL_SECRET=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)" | sudo tee .env
+docker compose up -d
+cat .env
+```
+
+Update **Execution servers list** in Moodle to the new URL right away, because running tasks fail until both sides match.
+
+### Update the jail image
+
+```bash
+cd /opt/vpl-jail
+docker compose pull && docker compose up -d
+docker image prune -f
+```
+
+Avoid updating during exams.
+
+### After BigBlueButton updates
+
+Re-running `bbb-install.sh` can rewrite HAProxy and nginx settings or reissue the certificate for the BBB hostname only. After each BBB update, check that:
+
+- the certificate still lists `vpl.ct.utfpr.edu.br` (step 3 verification),
+- `/etc/nginx/sites-enabled/vpl` still exists and contains `proxy_pass_header Server`,
+- _Check execution servers_ shows **ready**.
+
+### Capacity
+
+The jail shares CPU and memory with BigBlueButton and Moodle. Watch `docker stats vpl-jail` during the first large programming class. If classes grow, move the jail to its own VM. Only the hostname's DNS record and the nginx/HAProxy layer change, and Moodle keeps the same URL.
