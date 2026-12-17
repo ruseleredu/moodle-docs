@@ -1,0 +1,366 @@
+---
+id: deploy-moodle-sandbox
+title: Set up STACK and CodeRunner with moodle-sandbox
+sidebar_label: STACK and CodeRunner sandbox
+description: Run goemaxima (STACK) and Jobe (CodeRunner) on a private, internal Docker network that only the Moodle containers can reach, using the moodle-sandbox repository.
+tags: [moodle, stack, coderunner, goemaxima, jobe, docker]
+---
+
+# Set up STACK and CodeRunner with moodle-sandbox
+
+The **moodle-sandbox** repository runs the two code-execution services used by Moodle question types:
+
+| Service  | Image                    | Used by                         | Address for Moodle             |
+| -------- | ------------------------ | ------------------------------- | ------------------------------ |
+| `maxima` | `mathinstitut/goemaxima` | STACK (`qtype_stack`)           | `http://maxima:8080/goemaxima` |
+| `jobe`   | `trampgeek/jobeinabox`   | CodeRunner (`qtype_coderunner`) | `jobe` (port 80)               |
+
+Only the **Moodle server** calls these services. Students' browsers never connect to them, so, unlike VPL, they need **no public hostname, no nginx site and no certificate**.
+
+```text
+moodle-app / moodle-cron ──(moodle-sandbox: internal Docker network)──► maxima:8080   (STACK)
+                                                                      └─► jobe:80       (CodeRunner)
+```
+
+| Item                  | Value on this server        |
+| --------------------- | --------------------------- |
+| Repository folder     | `/opt/moodle-sandbox`       |
+| Moodle project folder | `/opt/mdl53`                |
+| Moodle web container  | `moodle-app`                |
+| Sandbox network       | `moodle-sandbox` (internal) |
+| Sandbox subnet        | `172.31.250.0/24`           |
+
+## Security model
+
+- **No published ports.** Nothing from the sandbox listens on the host.
+- **Internal network.** `moodle-sandbox` is created with `--internal`, so it has no route to the internet, the host, the LAN or other Docker networks. Student code running in Jobe cannot reach BigBlueButton, the databases or the internet.
+- **Only Moodle can call it.** The `moodle-app` and `moodle-cron` containers join the sandbox network in addition to their own.
+- **Least privilege for Maxima.** The container is read-only, uses a tmpfs for `/tmp`, and has only the `SETUID` and `SETGID` capabilities.
+- **Resource caps for Jobe.** `JOBE_CPUS` and `JOBE_MEMORY` stop runaway programs from starving BBB and Moodle.
+- **Moodle's cURL protection stays on.** Every private range stays blocked except the sandbox subnet.
+
+## Repository layout
+
+```text
+moodle-sandbox/
+├── compose.yaml                           # services (official images)
+├── compose.local.yaml                     # override: locally built images
+├── .env.example                           # settings template -> .env
+├── scripts/
+│   ├── create-network.sh                  # create the internal network (idempotent)
+│   ├── build-local.sh                     # build images from upstream sources
+│   ├── update.sh                          # pull or build, restart, prune, test
+│   ├── test.sh                            # smoke tests (+ --full Jobe test suite)
+│   ├── moodle-curl-blocklist.py           # generate Moodle cURL blocked hosts list
+│   └── lib.sh                             # shared helpers
+├── moodle/
+│   ├── docker-compose.moodle-snippet.yml  # lines to add to the Moodle project
+│   └── configure-moodle.sh                # apply Moodle settings via admin CLI
+└── secrets/
+    └── api_keys.example                   # optional Jobe API keys (local build)
+```
+
+## Prerequisites
+
+- Docker Engine and the Docker Compose plugin
+- `git` and `python3` on the host
+- The Moodle Docker project in `/opt/mdl53` (see _Deploy Moodle alongside BigBlueButton 4.0_)
+- The **STACK** and/or **CodeRunner** plugins installed in Moodle
+
+## 1. Get the repository and configure it
+
+```bash
+sudo git clone https://github.com/YOUR-ORG/moodle-sandbox.git /opt/moodle-sandbox
+cd /opt/moodle-sandbox
+sudo cp .env.example .env
+sudo chmod +x scripts/*.sh moodle/*.sh
+sudo nano .env
+```
+
+### Choose `STACKMAXIMA_VERSION`
+
+The goemaxima image tag is the **stackmaxima** version. That's a date-like number such as `2026111800`, not the STACK or Maxima version.
+
+1. In Moodle, go to _Site administration → Plugins → Plugins overview_ and note the `qtype_stack` version.
+2. Find the matching row in the version table of the [goemaxima README](https://github.com/mathinstitut/goemaxima).
+3. Put the stackmaxima version in `.env`, and note the **Maxima version** from the same row for the STACK settings.
+
+```ini title="/opt/moodle-sandbox/.env (main settings)"
+COMPOSE_FILE=compose.yaml
+STACKMAXIMA_VERSION=2026111800
+GOEMAXIMA_NUSER=32
+GOEMAXIMA_QUEUE_LEN=3
+JOBE_CPUS=4
+JOBE_MEMORY=4g
+SANDBOX_NETWORK=moodle-sandbox
+SANDBOX_SUBNET=172.31.250.0/24
+TZ=America/Sao_Paulo
+```
+
+### Check that the subnet is free
+
+```bash
+docker network ls
+ip route | grep 172.31.250      # must print nothing
+```
+
+If you choose another `SANDBOX_SUBNET`, regenerate Moodle's cURL blocked-hosts list in step 4.
+
+## 2. Create the network and start the services
+
+```bash
+cd /opt/moodle-sandbox
+scripts/create-network.sh
+docker compose up -d
+docker compose ps
+scripts/test.sh
+```
+
+`scripts/test.sh` runs its checks from a temporary container on the sandbox network, which is the same view Moodle has. It checks that:
+
+- Jobe lists its languages,
+- Jobe runs a Python program,
+- goemaxima answers on port 8080 (`/metrics`),
+- Jobe **cannot** reach the internet,
+- the network is internal.
+
+## 3. Attach Moodle to the sandbox network
+
+In `/opt/mdl53/docker-compose.yml`, add the sandbox network to the `moodle` and `moodle-cron` services, and declare it at the bottom:
+
+```yaml title="/opt/mdl53/docker-compose.yml (excerpt)"
+services:
+  moodle:
+    # ...existing settings...
+    networks:
+      - default
+      - sandbox
+
+  moodle-cron:
+    # ...existing settings...
+    networks:
+      - default
+      - sandbox
+
+networks:
+  sandbox:
+    external: true
+    name: moodle-sandbox
+```
+
+If you added a `maxima` service to the Moodle compose file earlier, remove it. Then:
+
+```bash
+cd /opt/mdl53
+docker compose up -d --no-deps --remove-orphans moodle moodle-cron
+docker exec moodle-app php -r 'echo file_get_contents("http://jobe/jobe/index.php/restapi/languages"),"\n";'
+docker exec moodle-app php -r 'echo substr(file_get_contents("http://maxima:8080/metrics"),0,200),"\n";'
+```
+
+The first command prints a list such as `[["c","..."],["python3","..."],...]`. The second prints metrics text.
+
+## 4. Allow Moodle's cURL to reach the sandbox
+
+By default, Moodle blocks requests to private addresses, including `172.16.0.0/12`, which contains the sandbox subnet. Without a change, STACK and CodeRunner report blocked URLs.
+
+The helper script keeps every private range blocked **except** the sandbox subnet:
+
+```bash
+cd /opt/moodle-sandbox
+python3 scripts/moodle-curl-blocklist.py
+```
+
+With the default subnet, `172.16.0.0/12` is replaced by:
+
+```text
+172.16.0.0/13
+172.24.0.0/14
+172.28.0.0/15
+172.30.0.0/16
+172.31.0.0/17
+172.31.128.0/18
+172.31.192.0/19
+172.31.224.0/20
+172.31.240.0/21
+172.31.248.0/23
+172.31.251.0/24
+172.31.252.0/22
+```
+
+Together these cover all of `172.16.0.0/12` except `172.31.250.0/24`.
+
+### Option A: apply with the script
+
+```bash
+cd /opt/moodle-sandbox
+moodle/configure-moodle.sh moodle-app /var/www/html
+```
+
+The script:
+
+- reads the current **cURL blocked hosts list** and carves out the sandbox subnet,
+- adds ports `80` and `8080` to **cURL allowed ports**,
+- sets STACK to the server platform with URL `http://maxima:8080/goemaxima`,
+- sets CodeRunner's Jobe server to `jobe`,
+- purges Moodle's caches.
+
+:::note
+The script sets plugin settings by their internal names (`platform`, `maximacommandserver`, `jobe_host`). After running it, open the STACK and CodeRunner settings pages once and confirm the values.
+:::
+
+### Option B: set by hand
+
+In _Site administration → General → Security → HTTP security_:
+
+- **cURL blocked hosts list:** replace the `172.16.0.0/12` line with the list above and keep all other lines.
+- **cURL allowed ports:** make sure `80` and `8080` are listed.
+
+## 5. Configure the question types
+
+### STACK
+
+_Site administration → Plugins → Question types → STACK_:
+
+| Setting                         | Value                                  |
+| ------------------------------- | -------------------------------------- |
+| Platform type                   | `Server`                               |
+| Maxima version                  | from the goemaxima table row you chose |
+| URL of the remote Maxima server | `http://maxima:8080/goemaxima`         |
+
+Then open the STACK **healthcheck** page. All checks should pass, including rendered plots.
+
+### CodeRunner
+
+_Site administration → Plugins → Question types → CodeRunner_:
+
+| Setting      | Value                                          |
+| ------------ | ---------------------------------------------- |
+| Jobe server  | `jobe` (no `http://`, no port)                 |
+| Jobe API key | any value, unless Jobe was built with API keys |
+
+Then preview one of CodeRunner's sample questions.
+
+## Image modes: official or locally built
+
+### Official images (default)
+
+```ini
+COMPOSE_FILE=compose.yaml
+```
+
+`scripts/update.sh` pulls the newest images from Docker Hub. You get security fixes when the upstream maintainers publish new images.
+
+### Locally built images
+
+```ini
+COMPOSE_FILE=compose.yaml:compose.local.yaml
+```
+
+`scripts/build-local.sh` builds both images on this server from the upstream sources, so the OS packages are always current:
+
+| Image                                 | Built from                        | How                                                                                             |
+| ------------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `local/jobeinabox:latest`             | `JOBE_GIT` / `JOBE_REF`           | `docker build --pull --no-cache` with `TZ` from `.env`                                          |
+| `local/goemaxima:STACKMAXIMA_VERSION` | `GOEMAXIMA_GIT` / `GOEMAXIMA_REF` | clones `build/goemaxima`, pulls the base images, runs the upstream `buildimage.sh`, then retags |
+
+```bash
+cd /opt/moodle-sandbox
+scripts/build-local.sh            # both images
+scripts/build-local.sh jobe       # only Jobe
+scripts/build-local.sh maxima     # only goemaxima
+docker compose up -d
+scripts/test.sh
+```
+
+Leave `JOBE_REF` and `GOEMAXIMA_REF` empty to build each repository's default branch, or set a branch, tag or commit. The goemaxima build compiles Maxima and takes a while. The chosen version must be listed in `build/goemaxima/versions`.
+
+### Optional: Jobe API keys (local build only)
+
+```bash
+cd /opt/moodle-sandbox
+cp secrets/api_keys.example secrets/api_keys
+nano secrets/api_keys       # one line per key:  'YOUR-KEY' => 60,
+scripts/build-local.sh jobe
+docker compose up -d jobe
+```
+
+Set the same key in CodeRunner's **Jobe API key**. `secrets/api_keys` is git-ignored. Jobe is only reachable from the internal network, so keys are optional.
+
+## Updating
+
+```bash
+cd /opt/moodle-sandbox
+scripts/update.sh             # pull (official) or rebuild (local), restart, prune, test
+scripts/update.sh --no-test
+```
+
+To update automatically, for example every Sunday at 04:17:
+
+```cron title="/etc/cron.d/moodle-sandbox"
+17 4 * * 0  root  /opt/moodle-sandbox/scripts/update.sh >> /var/log/moodle-sandbox-update.log 2>&1
+```
+
+:::warning[Avoid updates during exams]
+Containers are recreated during an update, so STACK and CodeRunner checks fail for a few seconds.
+:::
+
+### When STACK is upgraded
+
+1. Find the new stackmaxima version in the goemaxima table.
+2. Update `STACKMAXIMA_VERSION` in `.env`.
+3. Run `scripts/update.sh`.
+4. Update the **Maxima version** in the STACK settings and run the healthcheck.
+
+## Performance
+
+Both services already work in parallel inside one container:
+
+- goemaxima keeps a pool of Maxima processes (`GOEMAXIMA_NUSER`, up to 32, with `GOEMAXIMA_QUEUE_LEN` kept warm),
+- Jobe runs several jobs at once.
+
+On a single server, give the existing containers more room before adding replicas:
+
+- raise `GOEMAXIMA_QUEUE_LEN` (for example to 6–8) before large STACK quizzes,
+- raise `JOBE_CPUS` and `JOBE_MEMORY` during programming exams,
+- watch `docker stats maxima jobe` during a real quiz.
+
+Replicas on the same host share the same cores. They mainly add resilience. For Jobe, round-robin replicas can also send a run to a replica that never received the question's support files. If load grows, move the sandbox to its own server instead.
+
+## Troubleshooting
+
+| Symptom                                                               | Likely cause                                                   | Fix                                                                       |
+| --------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| STACK or CodeRunner reports a blocked URL                             | Moodle cURL security                                           | Step 4                                                                    |
+| `Could not resolve host: jobe` / `maxima`                             | Moodle container not on the sandbox network                    | Step 3                                                                    |
+| `network moodle-sandbox declared as external, but could not be found` | Network not created                                            | `scripts/create-network.sh`                                               |
+| STACK healthcheck shows a version mismatch                            | `STACKMAXIMA_VERSION` doesn't match `qtype_stack`              | Pick the right row, then `scripts/update.sh`                              |
+| `pull access denied for local/...`                                    | Local mode enabled but images not built                        | `scripts/build-local.sh`, or set `COMPOSE_FILE=compose.yaml`              |
+| goemaxima local build fails                                           | Version not in `build/goemaxima/versions`, or upstream changed | Check `STACKMAXIMA_VERSION`, or pin `GOEMAXIMA_REF`                       |
+| Server slow during programming exams                                  | Jobe using too many resources                                  | Lower `JOBE_CPUS` or `JOBE_MEMORY`, or move the sandbox to its own server |
+
+Useful commands:
+
+```bash
+cd /opt/moodle-sandbox
+docker compose ps
+docker compose logs -f jobe
+docker compose logs -f maxima
+docker stats maxima jobe
+docker network inspect moodle-sandbox
+scripts/test.sh --full        # includes Jobe's own test suite (several minutes)
+```
+
+## Removing
+
+```bash
+cd /opt/moodle-sandbox
+docker compose down
+```
+
+Then remove the `sandbox` network lines from `/opt/mdl53/docker-compose.yml`, run `docker compose up -d --no-deps moodle moodle-cron` in `/opt/mdl53`, and delete the network:
+
+```bash
+docker network rm moodle-sandbox
+```
+
+Finally, restore `172.16.0.0/12` in Moodle's cURL blocked hosts list.
